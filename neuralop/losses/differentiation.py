@@ -1215,6 +1215,15 @@ class FourierDiff:
         derivatives = self._compute_multiple_derivatives_1d(u, [order])
         return derivatives[0]
 
+    def _filter_full_fft(self, u_h):
+        # The low positive and negative frequencies lie at opposite ends of each axis.
+        for axis in range(-self.dim, 0):
+            n = u_h.size(axis)
+            cutoff = int((n // 2 + 1) * self.low_pass_filter_ratio)
+            stop = min(n, n - cutoff + 1)
+            if cutoff < stop:
+                u_h.narrow(axis, cutoff, stop - cutoff).zero_()
+
     def _compute_multiple_derivatives_2d(self, u, derivatives):
         """2D multiple derivatives computation."""
         if u is None:
@@ -1247,10 +1256,7 @@ class FourierDiff:
 
         # Apply low-pass filter if specified
         if self.low_pass_filter_ratio is not None:
-            cutoff_x = int(nx * self.low_pass_filter_ratio)
-            cutoff_y = int(ny * self.low_pass_filter_ratio)
-            u_h[..., cutoff_y:, :] = 0
-            u_h[..., :, cutoff_x:] = 0
+            self._filter_full_fft(u_h)
 
         # Compute derivatives
         results = []
@@ -1316,12 +1322,7 @@ class FourierDiff:
 
         # Apply low-pass filter if specified
         if self.low_pass_filter_ratio is not None:
-            cutoff_x = int(nx * self.low_pass_filter_ratio)
-            cutoff_y = int(ny * self.low_pass_filter_ratio)
-            cutoff_z = int(nz * self.low_pass_filter_ratio)
-            u_h[..., cutoff_y:, :, :] = 0
-            u_h[..., :, cutoff_x:, :] = 0
-            u_h[..., :, :, cutoff_z:] = 0
+            self._filter_full_fft(u_h)
 
         # Compute derivatives
         results = []
