@@ -494,3 +494,18 @@ def test_fourier_diff_3d(use_fc):
     assert gradient.shape == (3, nz, ny, nx)
     assert divergence.shape == (nx, ny, nz)
     assert curl.shape == (3, nz, ny, nx)
+
+
+@pytest.mark.parametrize("shape", [(32, 19), (32, 19, 16)])
+def test_fourier_low_pass_preserves_conjugate_pairs(shape):
+    diff = FourierDiff(dim=len(shape), low_pass_filter_ratio=0.5)
+    for axis, n in enumerate(shape):
+        x = 2 * torch.pi * torch.arange(n, dtype=torch.float64) / n
+        broadcast_shape = [1] * len(shape)
+        broadcast_shape[axis] = n
+        u = (x.sin() + (7 * x).sin()).reshape(broadcast_shape).expand(shape).contiguous()
+        expected = x.cos().reshape(broadcast_shape).expand(shape)
+        if n == 32:  # The 32-point axis retains mode 7 at this cutoff.
+            expected = expected + (7 * (7 * x).cos()).reshape(broadcast_shape).expand(shape)
+        actual = diff.partial(u, direction="xyz"[axis])
+        assert_close(actual, expected)
