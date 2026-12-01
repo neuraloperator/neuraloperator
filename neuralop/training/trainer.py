@@ -205,7 +205,7 @@ class Trainer:
             self.model = DDP(self.model, device_ids=[device_id], output_device=device_id)
 
         if self.data_processor is not None:
-            self.data_processor = self.data_processor.to(self.device)
+            self.data_processor.to(self.device)
 
         # ensure save_best is a metric we collect
         if self.save_best is not None:
