@@ -871,7 +871,13 @@ class FourierDiff:
     dim : int
         Dimension of the input field. Must be 1, 2, or 3.
     L : float or tuple, optional
-        Length of the domain for Fourier differentiation. By default 2*pi for each dimension.
+        Sampled length along each spatial axis, equal to `n * dx` for `n`
+        equally spaced samples with spacing `dx`. For a periodic interval,
+        exclude its right endpoint, for example `torch.linspace(0, L, n + 1)[:-1]`.
+        The same spacing convention applies with Fourier continuation. If
+        both endpoints of a nonperiodic interval are sampled, use `n * dx`
+        instead of the distance between the first and last samples.
+        By default 2*pi for each dimension.
     use_fc : str, optional
         Whether to use Fourier continuation for non-periodic functions.
         Options: False (no FC), 'Legendre', 'Gram'. By default False.
@@ -917,7 +923,7 @@ class FourierDiff:
     Examples
     --------
     >>> # 1D Fourier derivatives
-    >>> x = torch.linspace(0, 2*torch.pi, 100)
+    >>> x = torch.linspace(0, 2*torch.pi, 101)[:-1]
     >>> u = torch.sin(x)
     >>> fd1d = FourierDiff(dim=1, L=2*torch.pi, use_fc=False)
     >>> du_dx = fd1d.dx(u)  # First derivative
@@ -925,8 +931,8 @@ class FourierDiff:
     >>>
     >>> # 2D Fourier derivatives
     >>> fd2d = FourierDiff(dim=2, L=(2*torch.pi, 2*torch.pi), use_fc=False)
-    >>> x = torch.linspace(0, 2*torch.pi, 50)
-    >>> y = torch.linspace(0, 2*torch.pi, 50)
+    >>> x = torch.linspace(0, 2*torch.pi, 51)[:-1]
+    >>> y = torch.linspace(0, 2*torch.pi, 51)[:-1]
     >>> X, Y = torch.meshgrid(x, y, indexing='ij')
     >>> u = torch.sin(X) * torch.cos(Y)
     >>> du_dx = fd2d.dx(u)
@@ -935,9 +941,9 @@ class FourierDiff:
     >>>
     >>> # 3D Fourier derivatives
     >>> fd3d = FourierDiff(dim=3, L=(2*torch.pi, 2*torch.pi, 2*torch.pi), use_fc=False)
-    >>> x = torch.linspace(0, 2*torch.pi, 20)
-    >>> y = torch.linspace(0, 2*torch.pi, 20)
-    >>> z = torch.linspace(0, 2*torch.pi, 20)
+    >>> x = torch.linspace(0, 2*torch.pi, 21)[:-1]
+    >>> y = torch.linspace(0, 2*torch.pi, 21)[:-1]
+    >>> z = torch.linspace(0, 2*torch.pi, 21)[:-1]
     >>> X, Y, Z = torch.meshgrid(x, y, z, indexing='ij')
     >>> u = torch.sin(X) * torch.cos(Y) * torch.sin(Z)  # 3D scalar field
     >>> du_dx = fd3d.dx(u)

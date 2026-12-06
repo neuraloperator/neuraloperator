@@ -363,8 +363,8 @@ def test_fourier_diff_2d(use_fc):
     # Create a 2D periodic function: sin(x) * cos(y)
     L_x, L_y = 2 * torch.pi, 2 * torch.pi
     nx, ny = 64, 64
-    x = torch.linspace(0, L_x, nx, dtype=torch.float64)
-    y = torch.linspace(0, L_y, ny, dtype=torch.float64)
+    x = torch.linspace(0, L_x, nx + 1, dtype=torch.float64)[:-1]
+    y = torch.linspace(0, L_y, ny + 1, dtype=torch.float64)[:-1]
     X, Y = torch.meshgrid(x, y, indexing="ij")
 
     # Test function: f(x,y) = sin(x) * cos(y) for periodic, exp(-x) * sin(y) for non-periodic
@@ -402,6 +402,10 @@ def test_fourier_diff_2d(use_fc):
     # Test curl with a vector field
     curl = fd2d.curl(u_vector)
 
+    if not use_fc:
+        assert_close(df_dx_computed, X.cos() * Y.cos(), atol=1e-10, rtol=0)
+        assert_close(df_dy_computed, -X.sin() * Y.sin(), atol=1e-10, rtol=0)
+
     # Basic shape assertions - just check that derivatives have correct shapes
     assert df_dx_computed.shape == f.shape
     assert df_dy_computed.shape == f.shape
@@ -433,9 +437,9 @@ def test_fourier_diff_3d(use_fc):
     # Create a 3D periodic function: sin(x) * cos(y) * sin(z)
     L_x, L_y, L_z = 2 * torch.pi, 2 * torch.pi, 2 * torch.pi
     nx, ny, nz = 32, 32, 32
-    x = torch.linspace(0, L_x, nx, dtype=torch.float64)
-    y = torch.linspace(0, L_y, ny, dtype=torch.float64)
-    z = torch.linspace(0, L_z, nz, dtype=torch.float64)
+    x = torch.linspace(0, L_x, nx + 1, dtype=torch.float64)[:-1]
+    y = torch.linspace(0, L_y, ny + 1, dtype=torch.float64)[:-1]
+    z = torch.linspace(0, L_z, nz + 1, dtype=torch.float64)[:-1]
     X, Y, Z = torch.meshgrid(x, y, z, indexing="ij")
 
     # Test function: f(x,y,z) = sin(x) * cos(y) * sin(z) for periodic, exp(-x) * sin(y) * cos(z) for non-periodic
@@ -478,6 +482,11 @@ def test_fourier_diff_3d(use_fc):
 
     # Test curl with a vector field
     curl = fd3d.curl(u_vector)
+
+    if not use_fc:
+        assert_close(df_dx_computed, X.cos() * Y.cos() * Z.sin(), atol=1e-10, rtol=0)
+        assert_close(df_dy_computed, -X.sin() * Y.sin() * Z.sin(), atol=1e-10, rtol=0)
+        assert_close(df_dz_computed, X.sin() * Y.cos() * Z.cos(), atol=1e-10, rtol=0)
 
     # Basic shape assertions - just check that derivatives have correct shapes
     assert df_dx_computed.shape == f.shape
