@@ -1,6 +1,7 @@
 import abc
 import math
 import numpy
+import warnings
 
 import torch
 import torch.nn as nn
@@ -20,10 +21,13 @@ except ModuleNotFoundError:
         "Error: trying to import DISCO convolutions without optional dependency torch-harmonics. ",
         "Please install with `pip install torch-harmonics` and retry.",
     )
+from .filter_basis_3d import PiecewiseLinearFilterBasis3d, MorletFilterBasis3d
 
 basis_type_classes = {
     "piecewise_linear": PiecewiseLinearFilterBasis,
+    "piecewise_linear3d": PiecewiseLinearFilterBasis3d,
     "morlet": MorletFilterBasis,
+    "morlet3d": MorletFilterBasis3d,
     "zernike": ZernikeFilterBasis,
 }
 
@@ -49,6 +53,12 @@ def _normalize_convolution_filter_matrix(
         kernel_size = math.ceil(kernel_shape[0] / 2)
     elif len(kernel_shape) == 2:
         kernel_size = (kernel_shape[0] // 2) * kernel_shape[1] + kernel_shape[0] % 2
+    elif len(kernel_shape) == 3:
+        kernel_size = (kernel_shape[0] // 2) * kernel_shape[1] * kernel_shape[
+            2
+        ] + kernel_shape[0] % 2
+    else:
+        raise ValueError(f"Unsupported kernel_shape dimensionality: {kernel_shape}")
 
     # # reshape the indices implicitly to be ikernel, n_in, n_out
     # idx = torch.stack([psi_idx[0], psi_idx[1], psi_idx[2] // nlon_in, psi_idx[2] % nlon_in], dim=0)
@@ -184,6 +194,108 @@ def _precompute_convolution_filter_matrix(
     return idx, vals
 
 
+def _precompute_convolution_filter_matrix_3d(
+    grid_in,
+    grid_out,
+    kernel_shape,
+    quadrature_weights,
+    basis_type="piecewise_linear3d",
+    radius_cutoff=0.01,
+    periodic=False,
+    normalize=True,
+    transpose_normalization=False,
+):
+    # Validate dimensions (3D)
+    assert grid_in.shape[0] == 3, "grid_in must be 3D coordinates."
+    assert grid_out.shape[0] == 3, "grid_out must be 3D coordinates."
+
+    n_in = grid_in.shape[-1]
+    n_out = grid_out.shape[-1]
+
+    # reshape for broadcasting: [3, 1, N_in] and [3, N_out, 1]
+    grid_in = grid_in.reshape(3, 1, n_in)  # [3, 1, N]
+    grid_out = grid_out.reshape(3, n_out, 1)  # [3, M, 1]
+
+    # Pairwise differences -> [3, M, N]
+    diffs = grid_in - grid_out
+
+    # Periodic wrap (componentwise)
+    if periodic:
+        periodic_diffs = torch.where(diffs > 0.0, diffs - 1.0, diffs + 1.0)
+        diffs = torch.where(diffs.abs() < periodic_diffs.abs(), diffs, periodic_diffs)
+
+    # radial distance r: [M, N]
+    r = torch.sqrt((diffs**2).sum(dim=0) + 1e-12)
+
+    # spherical angles (same shapes [M, N])
+    # phi: azimuth angle in [-pi, pi]; add +pi if you want [0,2pi)
+    # phi = torch.atan2(diffs[1], diffs[0])  # shape [M, N]
+    phi = torch.atan2(diffs[1], diffs[2])
+    # polar angle theta in [0, pi]; clamp safe division
+    # theta = torch.acos(torch.clamp(diffs[2] / (r + 1e-12), -1.0, 1.0))
+    theta = torch.acos(torch.clamp(diffs[0] / (r + 1e-12), -1.0, 1.0))
+
+    # Instantiate basis
+    assert basis_type in basis_type_classes, f"Unknown basis {basis_type}"
+    basis = basis_type_classes[basis_type](kernel_shape)
+
+    # Compute sparse support representation. We pass r, theta, phi.
+    # Note: basis.compute_support_vals must accept (r, theta, phi, r_cutoff=...)
+    idx, vals = basis.compute_support_vals(r, theta, phi, r_cutoff=radius_cutoff)
+
+    # Some basis implementations may return idx in shape [K, nnz] or [nnz, K].
+    # We need to ensure idx has shape [4, nnz] where rows are:
+    # [basis_idx, output_idx, input_idx, unused]
+    # First, normalize to [K, nnz] format (transpose if needed)
+    if idx.dim() == 2 and idx.shape[0] > idx.shape[1]:
+        # idx is [nnz, K] with nnz > K, transpose to [K, nnz]
+        idx = idx.permute(1, 0).contiguous()
+    # If idx.shape[0] < idx.shape[1], it's already [K, nnz] format, no transpose needed
+
+    # Now idx should be [K, nnz]. Ensure it has 4 rows
+    K, nnz = idx.shape
+    if K == 2:
+        # Basis returned [basis_idx, input_idx] (2 rows)
+        # Since we have a single output point (grid_out has shape [3, 1]), output_idx should be 0
+        # The second row is the input index into the input grid
+        basis_idx = idx[0, :]  # [nnz]
+        input_idx = idx[1, :]  # [nnz] - linear index into input grid
+
+        # Construct proper idx format: [4, nnz]
+        # Format: [basis_idx, output_idx, input_idx, unused]
+        # Since M=1 (single output point), output_idx is always 0
+        idx = torch.stack(
+            [
+                basis_idx,
+                torch.zeros(nnz, dtype=idx.dtype, device=idx.device),  # output_idx = 0
+                input_idx,
+                torch.zeros(nnz, dtype=idx.dtype, device=idx.device),  # unused = 0
+            ],
+            dim=0,
+        )
+    elif K < 4:
+        # Pad with zeros if needed
+        padding = torch.zeros(4 - K, nnz, dtype=idx.dtype, device=idx.device)
+        idx = torch.cat([idx, padding], dim=0)
+    elif K > 4:
+        # Truncate to 4 rows
+        idx = idx[:4, :]
+
+    # If normalization requested
+    if normalize:
+        vals = _normalize_convolution_filter_matrix(
+            idx,
+            vals,
+            grid_in,
+            grid_out,
+            kernel_shape,
+            quadrature_weights,
+            transpose_normalization=transpose_normalization,
+        )
+
+    return idx, vals
+
+
 class DiscreteContinuousConv(nn.Module, metaclass=abc.ABCMeta):
     """ Abstract base class for DISCO convolutions.
     It is reproduced with permission from ``torch_harmonics.convolution``. 
@@ -224,7 +336,7 @@ class DiscreteContinuousConv(nn.Module, metaclass=abc.ABCMeta):
         out_channels: int,
         kernel_shape: Union[int, List[int]],
         basis_type: Literal[
-            "piecewise_linear", "morlet", "zernike"
+            "piecewise_linear", "piecewise_linear3d", "morlet", "zernike", "morlet3d"
         ] = "piecewise_linear",
         groups: Optional[int] = 1,
         bias: Optional[bool] = True,
@@ -236,8 +348,12 @@ class DiscreteContinuousConv(nn.Module, metaclass=abc.ABCMeta):
         else:
             self.kernel_shape = kernel_shape
 
-        if basis_type == "morlet":
+        if basis_type in ["morlet", "morlet3d"]:
             self.kernel_size = math.prod(self.kernel_shape)
+        elif basis_type == "piecewise_linear3d":
+            self.kernel_size = (self.kernel_shape[0] - 1) * self.kernel_shape[
+                1
+            ] * self.kernel_shape[2] + 1
         else:
             self.kernel_size = (self.kernel_shape[0] - 1) * self.kernel_shape[1] + 1
 
@@ -1038,6 +1154,313 @@ class EquidistantDiscreteContinuousConvTranspose2d(DiscreteContinuousConv):
             dilation=[1, 1],
             padding=[h_pad, w_pad],
             output_padding=[h_pad_out, w_pad_out],
+            groups=self.groups,
+        )
+
+        return out
+
+
+class EquidistantDiscreteContinuousConv3d(DiscreteContinuousConv):
+    """
+    Discrete-continuous convolutions (DISCO) on equidistant 3d grids.
+    This implementation maps to 3d convolution kernels which makes it more efficient
+    than an unstructured implementation. Due to the mapping to an equidistant grid,
+    the domain lengths need to be specified in order to compute the effective resolution
+    and the corresponding cutoff radius. Forward call expects an input of shape
+    (batch_size, in_channels, in_shape[0], in_shape[1], in_shape[2]).
+
+    Parameters
+    ----------
+    in_channels: int
+        input channels to DISCO convolution
+    out_channels: int
+        output channels of DISCO convolution
+    in_shape: Tuple[int]
+        shape of the (regular) input grid.
+    out_shape: Tuple[int]
+        shape of the (regular) output grid. Note that the side lengths
+        of out_shape must be less than or equal to the side lengths
+        of in_shape, and must be integer divisions of the corresponding
+        in_shape side lengths.
+    kernel_shape : ``Union[int, List[int]]``
+        Dimensions of the convolution kernel, either one int or a three-int tuple.
+        * If one int k, the kernel will be a cube of shape (k,k,k), meaning the convolution
+        will be 'isotropic': all directions are equally scaled in feature space.
+
+        * If three ints (k1,k2,k3), the kernel will have shape (k1,k2,k3), meaning the convolution
+        will be 'anisotropic': directions can be compressed or stretched in feature space.
+    basis_type: str literal, must be 'piecewise_linear3d' or 'morlet3d'
+        choice of basis functions to use for convolution filter tensor.
+    domain_length: torch.Tensor, optional
+        extent/length of the physical domain. Assumes cube domain [-1, 1]^3 by default
+    periodic: bool, optional
+        whether the domain is periodic, by default False
+    groups: int, optional
+        number of groups in the convolution, by default 1
+    bias: bool, optional
+        whether to use a bias, by default True
+    radius_cutoff: float, optional
+        cutoff radius for the kernel. For a point ``x`` on the input grid,
+        every point ``y`` on the output grid with ``||x - y|| <= radius_cutoff``
+        will be affected by the value at ``x``.
+        By default, set to 2 / sqrt(# of output points)
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        in_shape: tuple[int, int, int],
+        out_shape: tuple[int, int, int],
+        kernel_shape: Union[int, list[int]],
+        basis_type: str = "piecewise_linear3d",
+        domain_length: Optional[tuple[float, float, float]] = None,
+        periodic: Optional[bool] = False,
+        groups: Optional[int] = 1,
+        bias: Optional[bool] = True,
+        radius_cutoff: Optional[float] = None,
+        **kwargs,
+    ):
+        super().__init__(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            kernel_shape=kernel_shape,
+            basis_type=basis_type,
+            groups=groups,
+            bias=bias,
+        )
+
+        # Consistent with 2D version
+        self.padding_mode = "circular" if periodic else "zeros"
+
+        # Domain lengths: default cube [-1, 1]^3 mapped from length 2
+        self.domain_length = [2, 2, 2] if domain_length is None else domain_length
+
+        # Cutoff radius: analogous to 2D logic
+        if radius_cutoff is None:
+            radius_cutoff = max(
+                [self.domain_length[i] / float(out_shape[i]) for i in (0, 1, 2)]
+            )
+
+        if radius_cutoff <= 0.0:
+            raise ValueError("Error, radius_cutoff has to be positive.")
+
+        # Compute discrete support window sizes (3D analogue of psi_local_h/w)
+        self.psi_local_d = (
+            math.floor(2 * radius_cutoff * in_shape[0] / self.domain_length[0]) + 1
+        )
+        self.psi_local_h = (
+            math.floor(2 * radius_cutoff * in_shape[1] / self.domain_length[1]) + 1
+        )
+        self.psi_local_w = (
+            math.floor(2 * radius_cutoff * in_shape[2] / self.domain_length[2]) + 1
+        )
+
+        # An even support window has no centre tap, and torch's conv3d applies a single
+        # symmetric `padding` per axis, so `out = in + 2*((K+1)//2 - 1) - K + 1 = in - 1`:
+        # the layer silently drops a voxel per even axis and samples the kernel half a
+        # voxel off centre. UDNO3D's F.interpolate skip guard then hides the mismatch, so
+        # the only visible symptom is a blurred, undersized volume. Fail loudly instead.
+        # psi_local is even exactly when frac(radius_cutoff / voxel_pitch) >= 0.5.
+        _even = [
+            (axis, k)
+            for axis, k in zip(
+                "dhw", (self.psi_local_d, self.psi_local_h, self.psi_local_w)
+            )
+            if k % 2 == 0
+        ]
+        if _even:
+            _pitch = [self.domain_length[i] / in_shape[i] for i in (0, 1, 2)]
+            _odd = lambda r: all((math.floor(2 * r / p) + 1) % 2 == 1 for p in _pitch)
+            _hint = next(
+                (
+                    radius_cutoff * (1.0 - j / 2000.0)
+                    for j in range(1, 1001)
+                    if _odd(radius_cutoff * (1.0 - j / 2000.0))
+                ),
+                None,
+            )
+            _msg = (
+                f"radius_cutoff={radius_cutoff} with in_shape={tuple(in_shape)} and "
+                f"domain_length={list(self.domain_length)} gives an even support window "
+                f"on axis/axes {[a for a, _ in _even]}: psi_local="
+                f"{(self.psi_local_d, self.psi_local_h, self.psi_local_w)}. Even windows "
+                f"lose one voxel per axis and shift the kernel half a voxel off centre."
+            )
+            if _hint is not None:
+                _msg += f" The nearest smaller cutoff giving all-odd windows is {_hint:.6g}."
+            _msg += (
+                " Pass allow_even_window=True to proceed anyway (output will be smaller"
+                " than the input)."
+            )
+            if kwargs.get("allow_even_window", False):
+                warnings.warn(_msg, RuntimeWarning, stacklevel=2)
+            else:
+                raise ValueError(_msg)
+
+        # Compute scale factors just like 2D version
+        assert (in_shape[0] >= out_shape[0]) and (in_shape[0] % out_shape[0] == 0)
+        self.scale_d = in_shape[0] // out_shape[0]
+
+        assert (in_shape[1] >= out_shape[1]) and (in_shape[1] % out_shape[1] == 0)
+        self.scale_h = in_shape[1] // out_shape[1]
+
+        assert (in_shape[2] >= out_shape[2]) and (in_shape[2] % out_shape[2] == 0)
+        self.scale_w = in_shape[2] // out_shape[2]
+
+        # Build local grid, analogous to 2D:
+        # linspace(-radius_cutoff, radius_cutoff, psi_local_dim)
+        xd = torch.linspace(-radius_cutoff, radius_cutoff, self.psi_local_d)
+        yh = torch.linspace(-radius_cutoff, radius_cutoff, self.psi_local_h)
+        zw = torch.linspace(-radius_cutoff, radius_cutoff, self.psi_local_w)
+
+        D, H, W = torch.meshgrid(xd, yh, zw, indexing="ij")
+        grid_in = torch.stack(
+            [D.reshape(-1), H.reshape(-1), W.reshape(-1)]
+        )  # Shape [3, N]
+
+        # Quadrature weights: perfect 3D match to 2D logic.
+        # This is the volume of one voxel, so all three domain lengths must appear;
+        # omitting domain_length[2] left it off by that factor.
+        self.q_weight = (
+            self.domain_length[0]
+            * self.domain_length[1]
+            * self.domain_length[2]
+            / (in_shape[0] * in_shape[1] * in_shape[2])
+        )
+        quadrature_weights = self.q_weight * torch.ones(
+            self.psi_local_d * self.psi_local_h * self.psi_local_w
+        )
+
+        # Single output point at the origin, as in 2D
+        grid_out = torch.zeros(3, 1)
+
+        # Precompute psi on this local grid using the 3D version
+        idx, vals = _precompute_convolution_filter_matrix_3d(
+            grid_in,
+            grid_out,
+            self.kernel_shape,
+            quadrature_weights,
+            basis_type=basis_type,
+            radius_cutoff=radius_cutoff,
+            periodic=False,
+            normalize=True,
+        )
+
+        # Assemble dense local filter matrix, directly parallel to 2D version
+        num_points = self.psi_local_d * self.psi_local_h * self.psi_local_w
+        local_filter_matrix = torch.zeros(self.kernel_size, num_points)
+
+        # idx: [4, nnz] -> The format from compute_support_vals is [basis_idx, m, n, ?]
+        # where m is the output index (0 in our case, since we have 1 output point)
+        # and n is the linear input index into the flattened input grid
+        # We need to convert the linear index n to z, y, x coordinates
+        for ie in range(len(vals)):
+            f = idx[0, ie].item() if torch.is_tensor(idx[0, ie]) else int(idx[0, ie])
+
+            # idx[2, ie] is likely the linear input index n into the [M, N] grid
+            # Since M=1 (single output point), n is the input point index (0 to N-1)
+            linear_input_idx = (
+                idx[2, ie].item() if torch.is_tensor(idx[2, ie]) else int(idx[2, ie])
+            )
+
+            # Bounds check for linear input index
+            if linear_input_idx < 0 or linear_input_idx >= num_points:
+                continue  # Skip out-of-bounds indices
+
+            # Convert linear index to z, y, x coordinates
+            # grid_in is flattened as: D.reshape(-1), H.reshape(-1), W.reshape(-1)
+            # The meshgrid uses indexing="ij", so the order is (d, h, w) = (z, y, x)
+            z = linear_input_idx // (self.psi_local_h * self.psi_local_w)
+            remainder = linear_input_idx % (self.psi_local_h * self.psi_local_w)
+            y = remainder // self.psi_local_w
+            x = remainder % self.psi_local_w
+
+            # Bounds check for z, y, x (should always pass if linear_input_idx is valid)
+            if (
+                z < 0
+                or z >= self.psi_local_d
+                or y < 0
+                or y >= self.psi_local_h
+                or x < 0
+                or x >= self.psi_local_w
+            ):
+                continue  # Skip out-of-bounds indices
+
+            # Bounds check for f (basis index)
+            if f < 0 or f >= self.kernel_size:
+                continue  # Skip out-of-bounds basis index
+
+            # Compute linear index j from z, y, x (should equal linear_input_idx)
+            j = z * (self.psi_local_h * self.psi_local_w) + y * self.psi_local_w + x
+
+            # Final bounds check for j
+            if j < 0 or j >= num_points:
+                continue  # Skip out-of-bounds indices
+
+            local_filter_matrix[f, j] = vals[ie]
+
+        # Reshape into a 3D window
+        local_filter_matrix = local_filter_matrix.reshape(
+            self.kernel_size, self.psi_local_d, self.psi_local_h, self.psi_local_w
+        )
+
+        self.register_buffer(
+            "local_filter_matrix", local_filter_matrix, persistent=False
+        )
+
+    def get_local_filter_matrix(self):
+        """
+        Returns the precomputed local convolution filter matrix Psi.
+        Psi parameterizes the kernel function as basis functions
+        evaluated on the 3D grid.
+        """
+        # Permute to match the expected 3D convolution kernel format
+        # return self.local_filter_matrix.permute(0, 3, 2, 1).flip(dims=(-1, -2, -3))
+        return self.local_filter_matrix.flip(dims=(-1, -2, -3))
+
+    def compile_kernel(self, use_einsum: bool = True) -> torch.Tensor:
+        """Combines the local filter matrix (basis patterns) with the weights to create the final kernel."""
+        if use_einsum:
+            return torch.einsum(
+                "kxyz,ogk->ogxyz", self.get_local_filter_matrix(), self.weight
+            )
+        else:
+            raise NotImplementedError(
+                "Non-einsum implementation for faster execution is not implemented yet"
+            )
+            # Non-einsum implementation for faster execution
+            local_filter = self.get_local_filter_matrix()  # Shape: (k, x, y, z)
+            weight = self.weight  # Shape: (o, g, k)
+
+            # Reshape local_filter to (k, xyz) for matrix multiplication
+            k, x, y, z = local_filter.shape
+            local_filter_flat = local_filter.view(k, x * y * z)  # Shape: (k, xyz)
+
+            # Perform matrix multiplication: (o, g, k) @ (k, xyz) -> (o, g, xyz)
+            result = torch.matmul(weight, local_filter_flat)  # Shape: (o, g, xyz)
+
+            # Reshape back to (o, g, x, y, z)
+            return result.view(weight.shape[0], weight.shape[1], x, y, z)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Forward call. Expects an input of shape batch_size x in_channels x in_shape[0] x in_shape[1] x in_shape[2].
+        """
+        kernel = self.compile_kernel()
+
+        # padding is rounded down to give the right result when even kernels are applied
+        d_pad = (self.psi_local_d + 1) // 2 - 1
+        h_pad = (self.psi_local_h + 1) // 2 - 1
+        w_pad = (self.psi_local_w + 1) // 2 - 1
+
+        out = nn.functional.conv3d(
+            self.q_weight * x,
+            kernel,
+            self.bias,
+            stride=[self.scale_d, self.scale_h, self.scale_w],
+            dilation=1,
+            padding=[d_pad, h_pad, w_pad],
             groups=self.groups,
         )
 
