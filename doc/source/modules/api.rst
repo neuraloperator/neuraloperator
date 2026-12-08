@@ -333,6 +333,7 @@ Discrete-Continuous (DISCO) Convolutions
     DiscreteContinuousConvTranspose2d
     EquidistantDiscreteContinuousConv2d
     EquidistantDiscreteContinuousConvTranspose2d
+    EquidistantDiscreteContinuousConv3d
 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
