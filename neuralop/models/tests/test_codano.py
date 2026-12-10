@@ -1,5 +1,5 @@
 import torch
-from ..codano import CODANO
+from ..codano import CODANO, _irfftn_from_modes
 import pytest
 
 
@@ -95,3 +95,32 @@ def test_CODANO(
     in_data = torch.randn(2, new_n_var + 1, 32, 32)
     out = model(in_data, static_channels, input_var_ids)
     assert list(out.shape) == [2, new_n_var + 1, 32, 32]
+
+
+@pytest.mark.parametrize(
+    "modes,shape",
+    [((5,), (32,)), ((8, 4), (32, 32)), ((16, 9), (33, 32)), ((6, 6, 3), (16, 16, 15))],
+)
+def test_irfftn_from_modes_matches_reference_on_cpu(modes, shape):
+    """On CPU the Hermitian-enforcing path must equal torch.fft.irfftn exactly."""
+    torch.manual_seed(0)
+    c = torch.randn(1, 8, *modes, dtype=torch.cfloat)
+    torch.testing.assert_close(
+        _irfftn_from_modes(c, shape, True),
+        torch.fft.irfftn(c, s=shape),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="cuFFT behaviour needs a GPU")
+@pytest.mark.parametrize("batch", [1, 4])
+def test_irfftn_from_modes_gpu_matches_cpu(batch):
+    """cuFFT's C2R on non-Hermitian input depends on the number of batched transforms
+    (e.g. batch=4, 8 channels, 128x128 differs from CPU by ~19%). The Hermitian-enforcing
+    path must match the CPU reference regardless of batch layout."""
+    torch.manual_seed(0)
+    c = torch.randn(batch, 8, 16, 8, dtype=torch.cfloat)
+    ref = _irfftn_from_modes(c, (128, 128), True)
+    out = _irfftn_from_modes(c.cuda(), (128, 128), True).cpu()
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
