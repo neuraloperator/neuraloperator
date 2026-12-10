@@ -96,3 +96,31 @@ def test_equidistant_disco_conv2d(conv_type, groups, basis_type):
 
     res = conv_layer(x)
     assert res.shape == (batch_size, out_channels, *out_shape)
+
+
+@pytest.mark.parametrize("kernel_shape", [[2, 4], [3, 3], [3, 4]])
+def test_equidistant_disco_conv2d_periodic_shift_equivariance(kernel_shape):
+    """With periodic=True the layer must commute with circular shifts of the grid."""
+    n = 32
+    conv = EquidistantDiscreteContinuousConv2d(
+        1,
+        1,
+        (n, n),
+        (n, n),
+        kernel_shape,
+        periodic=True,
+        bias=False,
+        radius_cutoff=3 * 2 / n,
+    )
+    torch.manual_seed(0)
+    conv.weight.data.normal_()
+    x = torch.randn(1, 1, n, n)
+    y = conv(x)
+    for shift in (1, 5, 11):
+        y_shifted = conv(torch.roll(x, shifts=(shift, shift), dims=(2, 3)))
+        torch.testing.assert_close(
+            y_shifted,
+            torch.roll(y, shifts=(shift, shift), dims=(2, 3)),
+            atol=1e-5,
+            rtol=1e-5,
+        )
