@@ -842,13 +842,20 @@ class EquidistantDiscreteContinuousConv2d(DiscreteContinuousConv):
         # Check https://pytorch.org/docs/stable/generated/torch.nn.Conv2d.html for output shape math
         h_pad = (self.psi_local_h + 1) // 2 - 1
         w_pad = (self.psi_local_w + 1) // 2 - 1
+        x = self.q_weight * x
+        if self.padding_mode == "circular":
+            # periodic domain: wrap around instead of zero-padding
+            x = nn.functional.pad(x, (w_pad, w_pad, h_pad, h_pad), mode="circular")
+            conv_padding = [0, 0]
+        else:
+            conv_padding = [h_pad, w_pad]
         out = nn.functional.conv2d(
-            self.q_weight * x,
+            x,
             kernel,
             self.bias,
             stride=[self.scale_h, self.scale_w],
             dilation=1,
-            padding=[h_pad, w_pad],
+            padding=conv_padding,
             groups=self.groups,
         )
 
