@@ -11,6 +11,41 @@ from ..layers.resample import resample
 from ..layers.embeddings import GridEmbedding2D, GridEmbeddingND
 
 
+def _irfftn_from_modes(modes, s, enforce_hermitian_symmetry=True):
+    """Inverse real FFT of low-frequency ``modes`` onto a grid of spatial shape ``s``.
+
+    ``modes`` holds learned complex coefficients that are zero-padded to ``s`` and are
+    not Hermitian-symmetric in the leading dimensions. ``torch.fft.irfftn`` treats such
+    input as undefined on cuFFT, and the result can depend on the batch and channel
+    count of ``modes``. When ``enforce_hermitian_symmetry`` is True, this uses the same
+    split as :class:`SpectralConv`: an ``ifftn`` over all but the last dimension, real
+    0th (and Nyquist) frequency along the last dimension, then ``irfft``. On CPU the
+    result is identical to ``torch.fft.irfftn``.
+    """
+    s = tuple(s)
+    if not enforce_hermitian_symmetry:
+        return torch.fft.irfftn(modes, s=s)
+
+    if len(s) > 1:
+        modes = torch.fft.ifftn(modes, s=s[:-1], dim=tuple(range(-len(s), -1)))
+
+    # 0th frequency must be real
+    dc = modes[..., :1]
+    parts = [torch.complex(dc.real, torch.zeros_like(dc.real))]
+    if modes.shape[-1] > 1:
+        parts.append(modes[..., 1:])
+    modes = torch.cat(parts, dim=-1)
+
+    # Nyquist frequency must be real if the spatial size is even
+    if s[-1] % 2 == 0 and modes.shape[-1] == s[-1] // 2 + 1:
+        nyq = modes[..., -1:]
+        modes = torch.cat(
+            [modes[..., :-1], torch.complex(nyq.real, torch.zeros_like(nyq.real))],
+            dim=-1,
+        )
+    return torch.fft.irfft(modes, n=s[-1], dim=-1)
+
+
 class CODANO(nn.Module):
     """Codomain Attention Neural Operators (CoDA-NO) 
     
@@ -127,8 +162,9 @@ class CODANO(nn.Module):
         Additional arguments for the CoDA blocks. Default: {}
     enforce_hermitian_symmetry : bool, optional
         Whether to enforce Hermitian symmetry conditions when performing inverse FFT
-        for real-valued data. Only used when the convolution module is :class:`SpectralConv`
-        or a subclass; ignored otherwise. When True, explicitly enforces that the 0th
+        for real-valued data. In the CoDA blocks it is only used when the convolution module
+        is :class:`SpectralConv` or a subclass; the Fourier-parameterized positional encoding
+        and CLS token always honor it. When True, explicitly enforces that the 0th
         frequency and Nyquist frequency are real-valued before calling irfft. When False,
         relies on cuFFT's irfftn to handle symmetry automatically, which may fail on
         certain GPUs or input sizes, causing line artifacts. By default True.
@@ -236,8 +272,12 @@ class CODANO(nn.Module):
         self.positional_encoding_dim = positional_encoding_dim
         self.variable_ids = variable_ids
         self.attention_scalings = attention_scaling_factors
-        self.positional_encoding_modes = positional_encoding_modes
+        # copy, so halving the last mode below does not modify the caller's list
+        self.positional_encoding_modes = (
+            list(positional_encoding_modes) if positional_encoding_modes is not None else None
+        )
         self.static_channel_dim = static_channel_dim
+        self.enforce_hermitian_symmetry = enforce_hermitian_symmetry
         self.layer_kwargs = {**layer_kwargs, "enforce_hermitian_symmetry": enforce_hermitian_symmetry}
         self.use_positional_encoding = use_positional_encoding
         self.use_horizontal_skip_connection = use_horizontal_skip_connection
@@ -383,7 +423,11 @@ class CODANO(nn.Module):
         encoding_list = []
         for i in input_variable_ids:
             encoding_list.append(
-                torch.fft.irfftn(self.positional_encoding[i], s=x.shape[-self.n_dim :])
+                _irfftn_from_modes(
+                    self.positional_encoding[i],
+                    x.shape[-self.n_dim :],
+                    self.enforce_hermitian_symmetry,
+                )
             )
 
         return torch.stack(encoding_list, dim=1)
@@ -397,7 +441,9 @@ class CODANO(nn.Module):
             input tensor of shape (batch_size, num_inp_var, H, W, ...)
             This is used to determine the shape of the cls token.
         """
-        cls_token = torch.fft.irfftn(self.cls_token, s=x.shape[-self.n_dim :])
+        cls_token = _irfftn_from_modes(
+            self.cls_token, x.shape[-self.n_dim :], self.enforce_hermitian_symmetry
+        )
         repeat_shape = [1 for _ in x.shape]
         repeat_shape[0] = x.shape[0]
         cls_token = cls_token.repeat(*repeat_shape)
