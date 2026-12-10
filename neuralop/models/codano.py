@@ -272,7 +272,10 @@ class CODANO(nn.Module):
         self.positional_encoding_dim = positional_encoding_dim
         self.variable_ids = variable_ids
         self.attention_scalings = attention_scaling_factors
-        self.positional_encoding_modes = positional_encoding_modes
+        # copy, so halving the last mode below does not modify the caller's list
+        self.positional_encoding_modes = (
+            list(positional_encoding_modes) if positional_encoding_modes is not None else None
+        )
         self.static_channel_dim = static_channel_dim
         self.enforce_hermitian_symmetry = enforce_hermitian_symmetry
         self.layer_kwargs = {**layer_kwargs, "enforce_hermitian_symmetry": enforce_hermitian_symmetry}

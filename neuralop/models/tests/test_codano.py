@@ -124,3 +124,19 @@ def test_irfftn_from_modes_gpu_matches_cpu(batch):
     ref = _irfftn_from_modes(c, (128, 128), True)
     out = _irfftn_from_modes(c.cuda(), (128, 128), True).cpu()
     torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_codano_does_not_modify_positional_encoding_modes():
+    modes = [8, 8]
+    CODANO(
+        use_positional_encoding=True,
+        positional_encoding_dim=4,
+        positional_encoding_modes=modes,
+        variable_ids=["a", "b"],
+        n_layers=2,
+        n_heads=[1, 1],
+        n_modes=[[8, 8], [8, 8]],
+        attention_scaling_factors=[1, 1],
+        per_layer_scaling_factors=[[1, 1], [1, 1]],
+    )
+    assert modes == [8, 8]
