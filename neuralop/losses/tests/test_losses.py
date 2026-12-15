@@ -86,6 +86,55 @@ def test_hdivloss():
     assert mean_abs_hdiv.item() == 1.0
 
 
+@pytest.mark.parametrize("d", [2, 3])
+@pytest.mark.parametrize("take_root", [True, False])
+def test_hdiv_vector_fields(d, take_root):
+    # A trace-free affine map has zero divergence, even with nonzero cross derivatives.
+    steps = [0.5, 0.25, 2.0][:d]
+    grid = torch.meshgrid(
+        *(torch.arange(5 + i, dtype=torch.float64) * h for i, h in enumerate(steps)),
+        indexing="ij",
+    )
+    components = [grid[0] + grid[1], -grid[1]]
+    if d == 3:
+        components.append(grid[0])
+    solenoidal = torch.stack(components)
+    expanding = torch.stack(grid)  # divergence d
+    target = torch.stack([solenoidal, expanding])
+    pred = torch.zeros_like(target, requires_grad=True)
+    loss = HdivLoss(
+        d=d,
+        reduction="mean",
+        eps=0.0,
+        periodic_in_x=False,
+        periodic_in_y=False,
+        periodic_in_z=False,
+    )
+    energy = target.square().flatten(1).sum(1)
+    energy[1] += d**2 * grid[0].numel()
+    expected = math.prod(steps) * energy
+    if take_root:
+        expected = expected.sqrt()
+    actual = loss.abs(pred, target, quadrature=steps, take_root=take_root)
+    assert_close(actual, expected.mean())
+    actual.backward()
+    assert torch.isfinite(pred.grad).all()
+
+    # Scaling the prediction to three times the target doubles the error norm.
+    relative = loss(3 * target, target, quadrature=steps, take_root=take_root)
+    assert_close(relative, target.new_tensor(2.0 if take_root else 4.0))
+
+
+@pytest.mark.parametrize("d", [1, 2, 3])
+def test_hdiv_scalar_batch_is_not_a_vector_field(d):
+    # The leading axis is a batch even when the batch size happens to equal d.
+    x = torch.arange(d * 5**d, dtype=torch.float64).reshape(d, *([5] * d))
+    loss = HdivLoss(d=d, reduction="sum")
+    derivative = sum((x.roll(-1, i) - x.roll(1, i)) / 2 for i in range(1, d + 1))
+    expected = (x.square() + derivative.square()).flatten(1).sum(1).sqrt().sum()
+    assert_close(loss.abs(x, torch.zeros_like(x), quadrature=1.0), expected)
+
+
 @pytest.mark.parametrize("dim", [1, 2])
 def test_nonuniform_fd(dim: int):
     if dim == 1:
