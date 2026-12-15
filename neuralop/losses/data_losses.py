@@ -493,13 +493,19 @@ class H1Loss(object):
 class HdivLoss(object):
     """Hdiv Sobolev norm between two d-dimensional discretized functions.
 
+    For batched vector fields of shape ``(batch, d, *spatial)``, the norm
+    combines the squared magnitude of the field with its squared divergence
+    before taking the square root. Additional leading batch axes are allowed.
+    Use a singleton batch axis for a single vector field. Inputs without a
+    matching component axis retain the scalar, channel-wise behavior.
+
     .. note::
         In function space, the Sobolev norm is an integral over the
         entire domain. To ensure the norm converges to the integral,
         we scale the matrix norm by quadrature weights along each spatial dimension.
 
         If no quadrature is passed at a call to HdivLoss, we assume a regular
-        discretization and take ``1 / measure`` as the quadrature weights.
+        discretization and use the domain length divided by the grid size on each axis.
 
     Parameters
     ----------
@@ -593,43 +599,34 @@ class HdivLoss(object):
             quadrature weights
 
         """
-        dict_x = {}
-        dict_y = {}
+        fd = FiniteDiff(
+            dim=self.d,
+            h=quadrature,
+            periodic_in_x=self.periodic_in_x,
+            periodic_in_y=self.periodic_in_y,
+            periodic_in_z=self.periodic_in_z,
+        )
 
-        if self.d == 1:
-            dict_x[0] = x
-            dict_y[0] = y
+        def terms(field):
+            # A scalar batch (B, *spatial) can itself have B == d.
+            if field.ndim >= self.d + 2 and field.size(-self.d - 1) == self.d:
+                return {
+                    0: field.flatten(start_dim=-self.d - 1),
+                    1: fd.divergence(field).flatten(start_dim=-self.d),
+                }
 
-            fd1d = FiniteDiff(dim=1, h=quadrature[0], periodic_in_x=self.periodic_in_x)
-            div_x = fd1d.dx(x)
-            div_y = fd1d.dx(y)
+            # Preserve the existing scalar and independent-channel convention.
+            derivative = fd.dx(field)
+            if self.d >= 2:
+                derivative = derivative + fd.dy(field)
+            if self.d == 3:
+                derivative = derivative + fd.dz(field)
+            return {
+                0: field.flatten(start_dim=-self.d),
+                1: derivative.flatten(start_dim=-self.d),
+            }
 
-        elif self.d == 2:
-            dict_x[0] = torch.flatten(x, start_dim=-2)
-            dict_y[0] = torch.flatten(y, start_dim=-2)
-
-            fd2d = FiniteDiff(dim=2, h=quadrature, periodic_in_x=self.periodic_in_x, periodic_in_y=self.periodic_in_y)
-            x_x, x_y = fd2d.dx(x), fd2d.dy(x)
-            y_x, y_y = fd2d.dx(y), fd2d.dy(y)
-
-            div_x = torch.flatten(x_x + x_y, start_dim=-2)
-            div_y = torch.flatten(y_x + y_y, start_dim=-2)
-
-        else:
-            dict_x[0] = torch.flatten(x, start_dim=-3)
-            dict_y[0] = torch.flatten(y, start_dim=-3)
-
-            fd3d = FiniteDiff(dim=3, h=quadrature, periodic_in_x=self.periodic_in_x, periodic_in_y=self.periodic_in_y, periodic_in_z=self.periodic_in_z)
-            x_x, x_y, x_z = fd3d.dx(x), fd3d.dy(x), fd3d.dz(x)
-            y_x, y_y, y_z = fd3d.dx(y), fd3d.dy(y), fd3d.dz(y)
-
-            div_x = torch.flatten(x_x + x_y + x_z, start_dim=-3)
-            div_y = torch.flatten(y_x + y_y + y_z, start_dim=-3)
-
-        dict_x[1] = div_x
-        dict_y[1] = div_y
-
-        return dict_x, dict_y
+        return terms(x), terms(y)
 
     def uniform_quadrature(self, x):
         """
@@ -762,7 +759,7 @@ class HdivLoss(object):
                 UserWarning,
                 stacklevel=2
             )
-        return self.rel(y_pred, y, quadrature=quadrature)
+        return self.rel(y_pred, y, quadrature=quadrature, take_root=take_root)
 
 class PointwiseQuantileLoss(object):
     """PointwiseQuantileLoss computes Quantile Loss.
