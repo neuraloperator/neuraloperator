@@ -494,3 +494,45 @@ def test_fourier_diff_3d(use_fc):
     assert gradient.shape == (3, nz, ny, nx)
     assert divergence.shape == (nx, ny, nz)
     assert curl.shape == (3, nz, ny, nx)
+
+
+@pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
+def test_fourier_diff_matches_input_dtype(default_dtype):
+    """FourierDiff frequency grids must follow the input dtype, not global default."""
+    old_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(default_dtype)
+    try:
+        # 1D: d/dx sin(2*pi*x / 7) = (2*pi/7) * cos(2*pi*x / 7)
+        t = torch.arange(16, dtype=torch.float64) / 16
+        s1 = torch.sin(2 * torch.pi * t)
+        expected_1d = (2 * torch.pi / 7.0) * torch.cos(2 * torch.pi * t)
+        fd1 = FourierDiff(dim=1, L=7.0)
+        assert_close(fd1.dx(s1), expected_1d, atol=1e-12, rtol=1e-12)
+        assert fd1.dx(s1.float()).dtype == torch.float32
+
+        # 2D: exact #772 reproducer (zero divergence and near-cancellation peak)
+        s2 = torch.sin(2 * torch.pi * (t[:, None] + t[None, :]))
+        fd2 = FourierDiff(dim=2, L=(1.0, 7.0))
+        u_zero = torch.stack((s2, -7.0 * s2))
+        assert fd2.divergence(u_zero).abs().max().item() < 1e-12
+
+        a = 6.999999667976923
+        u_cancel = torch.stack((s2, -a * s2))
+        expected_peak = 2 * math.pi * abs(1.0 - a / 7.0)
+        assert_close(
+            fd2.divergence(u_cancel).abs().max(),
+            torch.tensor(expected_peak, dtype=torch.float64),
+            atol=1e-12,
+            rtol=1e-4,
+        )
+        assert fd2.divergence(u_zero.float()).dtype == torch.float32
+
+        # 3D: divergence-free field with non-unit domain length L=(1, 7, 3)
+        t3 = torch.arange(8, dtype=torch.float64) / 8
+        s3 = torch.sin(2 * torch.pi * (t3[:, None, None] + t3[None, :, None] + t3[None, None, :]))
+        fd3 = FourierDiff(dim=3, L=(1.0, 7.0, 3.0))
+        u3 = torch.stack((s3, -3.5 * s3, -1.5 * s3))
+        assert fd3.divergence(u3).abs().max().item() < 1e-12
+        assert fd3.divergence(u3.float()).dtype == torch.float32
+    finally:
+        torch.set_default_dtype(old_dtype)
