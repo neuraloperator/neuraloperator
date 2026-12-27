@@ -1187,7 +1187,9 @@ class FourierDiff:
         u_h = torch.fft.rfft(u_clone, dim=-1)
 
         # Frequency array
-        k_x = torch.fft.rfftfreq(nx, d=dx, device=u_h.device) * (2 * torch.pi)
+        k_x = torch.fft.rfftfreq(
+            nx, d=dx, device=u_h.device, dtype=u_h.real.dtype
+        ) * (2 * torch.pi)
 
         # Apply low-pass filter if specified
         if self.low_pass_filter_ratio is not None:
@@ -1239,8 +1241,12 @@ class FourierDiff:
         u_h = torch.fft.fft2(u_clone, dim=(-2, -1))
 
         # Frequency arrays
-        k_x = torch.fft.fftfreq(nx, d=dx, device=u_h.device) * (2 * torch.pi)
-        k_y = torch.fft.fftfreq(ny, d=dy, device=u_h.device) * (2 * torch.pi)
+        k_x = torch.fft.fftfreq(
+            nx, d=dx, device=u_h.device, dtype=u_h.real.dtype
+        ) * (2 * torch.pi)
+        k_y = torch.fft.fftfreq(
+            ny, d=dy, device=u_h.device, dtype=u_h.real.dtype
+        ) * (2 * torch.pi)
 
         # Create frequency meshgrid
         KX, KY = torch.meshgrid(k_x, k_y, indexing="ij")
@@ -1307,9 +1313,15 @@ class FourierDiff:
         u_h = torch.fft.fftn(u_clone, dim=(-3, -2, -1))
 
         # Frequency arrays
-        k_x = torch.fft.fftfreq(nx, d=dx, device=u_h.device) * (2 * torch.pi)
-        k_y = torch.fft.fftfreq(ny, d=dy, device=u_h.device) * (2 * torch.pi)
-        k_z = torch.fft.fftfreq(nz, d=dz, device=u_h.device) * (2 * torch.pi)
+        k_x = torch.fft.fftfreq(
+            nx, d=dx, device=u_h.device, dtype=u_h.real.dtype
+        ) * (2 * torch.pi)
+        k_y = torch.fft.fftfreq(
+            ny, d=dy, device=u_h.device, dtype=u_h.real.dtype
+        ) * (2 * torch.pi)
+        k_z = torch.fft.fftfreq(
+            nz, d=dz, device=u_h.device, dtype=u_h.real.dtype
+        ) * (2 * torch.pi)
 
         # Create frequency meshgrid
         KX, KY, KZ = torch.meshgrid(k_x, k_y, k_z, indexing="ij")
